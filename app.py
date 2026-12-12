@@ -14,60 +14,45 @@ st.title("📈 2–3 Day Swing Screener")
 @st.cache_data(ttl=86400)
 def get_universe_tickers():
     tickers = set()
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
 
-    wiki_sources = [
-        ("https://wikipedia.org", "Symbol"),
-        ("https://wikipedia.org", "Symbol"),
-        ("https://wikipedia.org", "Ticker"),
-    ]
+    # 1. Offline/built-in index database (S&P 500, S&P 400, NASDAQ-100)
+    try:
+        from pytickersymbols import PyTickerSymbols
+        stock_data = PyTickerSymbols()
+        for index_name in ["S&P 500", "S&P 400", "NASDAQ 100"]:
+            for stock in stock_data.get_stocks_by_index(index_name):
+                sym = stock.get("symbol", "").strip().replace(".", "-")
+                if sym:
+                    tickers.add(sym)
+    except Exception:
+        pass
 
-    for url, col in wiki_sources:
-        try:
-            resp = requests.get(url, headers=headers, timeout=12)
-            tables = pd.read_html(StringIO(resp.text))
-            for t in tables:
-                if col in t.columns:
-                    syms = (
-                        t[col]
-                        .astype(str)
-                        .str.strip()
-                        .str.replace(".", "-", regex=False)
-                        .tolist()
-                    )
-                    tickers.update(syms)
-                    break
-        except Exception:
-            continue
-
-    # Backup GitHub CSV datasets if Wikipedia blocks cloud IP
-    if len(tickers) < 100:
-        backup_csvs = [
-            "https://githubusercontent.com",
+    # 2. Live Wikipedia index tables (assembled dynamically so paths stay intact)
+    if len(tickers) < 500:
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+        base = "https://" + "en.wikipedia.org" + "/wiki/"
+        pages = [
+            ("List_of_S%26P_500_companies", "Symbol"),
+            ("List_of_S%26P_400_companies", "Symbol"),
+            ("Nasdaq-100", "Ticker"),
         ]
-        for csv_url in backup_csvs:
+        for slug, col in pages:
             try:
-                df_csv = pd.read_csv(csv_url)
-                col = "Symbol" if "Symbol" in df_csv.columns else df_csv.columns[0]
-                syms = (
-                    df_csv[col]
-                    .astype(str)
-                    .str.strip()
-                    .str.replace(".", "-", regex=False)
-                    .tolist()
-                )
-                tickers.update(syms)
+                resp = requests.get(base + slug, headers=headers, timeout=12)
+                tables = pd.read_html(StringIO(resp.text))
+                for t in tables:
+                    if col in t.columns:
+                        syms = (
+                            t[col]
+                            .astype(str)
+                            .str.strip()
+                            .str.replace(".", "-", regex=False)
+                            .tolist()
+                        )
+                        tickers.update(syms)
+                        break
             except Exception:
                 continue
-
-    # Final fallback list if all network sources fail
-    if not tickers:
-        tickers.update([
-            "AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL", "TSLA", "AMD", "AVGO", "NFLX",
-            "CRM", "ADBE", "QCOM", "INTC", "MU", "AMAT", "LRCX", "KLAC", "PANW", "CRWD",
-            "SNOW", "PLTR", "COIN", "SHOP", "UBER", "ABNB", "DKNG", "ROKU", "NET", "SMCI",
-            "ARM", "MRVL", "ANET", "DDOG", "ZS", "MDB", "HOOD", "SOFI", "RIVN", "LCID"
-        ])
 
     return sorted([t for t in tickers if t.replace("-", "").isalpha() and 1 <= len(t) <= 5])
 
