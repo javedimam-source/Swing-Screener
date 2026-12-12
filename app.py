@@ -5,6 +5,7 @@ import numpy as np
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import requests
+from io import StringIO
 
 st.set_page_config(page_title="Swing Screener", layout="wide")
 st.title("📈 2–3 Day Swing Screener")
@@ -12,29 +13,41 @@ st.title("📈 2–3 Day Swing Screener")
 # --- 1. Fetch Tickers (S&P 500, S&P 400, NASDAQ-100) ---
 @st.cache_data(ttl=86400)
 def get_universe_tickers():
-    headers = {"User-Agent": "Mozilla/5.0"}
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
     tickers = set()
-    urls = [
-        ("https://wikipedia.org", 0, "Symbol"),
-        ("https://wikipedia.org", 0, "Symbol"),
-        ("https://wikipedia.org", 4, "Ticker"),
+    sources = [
+        ("https://wikipedia.org", "Symbol"),
+        ("https://wikipedia.org", "Symbol"),
+        ("https://wikipedia.org", "Ticker"),
     ]
-    for url, table_idx, col in urls:
+    for url, col in sources:
         try:
-            html = requests.get(url, headers=headers, timeout=10).text
-            tables = pd.read_html(html)
+            resp = requests.get(url, headers=headers, timeout=10)
+            tables = pd.read_html(StringIO(resp.text))
             for t in tables:
                 if col in t.columns:
-                    syms = t[col].astype(str).str.replace(".", "-", regex=False).tolist()
+                    syms = t[col].astype(str).str.strip().str.replace(".", "-", regex=False).tolist()
                     tickers.update(syms)
                     break
         except Exception:
             continue
-    return sorted([t for t in tickers if t.isalpha() or "-" in t])
+
+    # Fallback liquid tickers in case Wikipedia blocks a cloud IP
+    if not tickers:
+        tickers.update([
+            "AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL", "TSLA", "AMD", "AVGO", "NFLX",
+            "CRM", "ADBE", "QCOM", "INTC", "MU", "AMAT", "LRCX", "KLAC", "PANW", "CRWD",
+            "SNOW", "PLTR", "COIN", "SQ", "SHOP", "UBER", "ABNB", "DKNG", "ROKU", "NET"
+        ])
+
+    return sorted([t for t in tickers if t.replace("-", "").isalpha()])
 
 # --- 2. Screen Stocks ---
 @st.cache_data(ttl=900)
 def run_screener(tickers, min_vol=1_200_000, min_price=10.0):
+    if not tickers:
+        return pd.DataFrame()
+
     data = yf.download(
         tickers, period="3mo", interval="1d", group_by="ticker", threads=True, progress=False
     )
@@ -42,8 +55,14 @@ def run_screener(tickers, min_vol=1_200_000, min_price=10.0):
 
     for ticker in tickers:
         try:
-            df = data[ticker].dropna()
-            if len(df) < 25:
+            if isinstance(data.columns, pd.MultiIndex):
+                if ticker not in data.columns.get_level_values(0):
+                    continue
+                df = data[ticker].dropna()
+            else:
+                df = data.dropna()
+
+            if len(df) < 50:
                 continue
 
             close = df["Close"]
@@ -59,9 +78,9 @@ def run_screener(tickers, min_vol=1_200_000, min_price=10.0):
                 continue
 
             # Trend & Momentum (EMA 9 > EMA 21, Price > SMA 50)
-            ema9 = close.ewm(span=9, adjust=False).mean().iloc[-1]
-            ema21 = close.ewm(span=21, adjust=False).mean().iloc[-1]
-            sma50 = close.tail(50).mean()
+            ema9 = float(close.ewm(span=9, adjust=False).mean().iloc[-1])
+            ema21 = float(close.ewm(span=21, adjust=False).mean().iloc[-1])
+            sma50 = float(close.tail(50).mean())
 
             # 14-day ATR
             tr = pd.concat([
@@ -74,14 +93,13 @@ def run_screener(tickers, min_vol=1_200_000, min_price=10.0):
 
             # RSI (14)
             delta = close.diff()
-            gain = delta.clip(lower=0).tail(14).mean()
-            loss = -delta.clip(upper=0).tail(14).mean()
+            gain = float(delta.clip(lower=0).tail(14).mean())
+            loss = float(-delta.clip(upper=0).tail(14).mean())
             rs = gain / loss if loss != 0 else 0
             rsi14 = 100 - (100 / (1 + rs))
 
-            # Swing Setup Criteria: Uptrend + healthy volatility for 4-8% 2-3 day move + not overbought
+            # Swing Setup Criteria
             if (curr_price > sma50) and (ema9 > ema21) and (2.0 <= atr_pct <= 6.5) and (45 <= rsi14 <= 68):
-                # 2-3 day swing target (~1.5x to 2.0x ATR, targeting ~4-8%)
                 target_price = curr_price + (1.75 * atr14)
                 stop_loss = curr_price - (1.0 * atr14)
                 upside_pct = ((target_price - curr_price) / curr_price) * 100
