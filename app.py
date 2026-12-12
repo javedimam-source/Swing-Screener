@@ -10,7 +10,7 @@ from io import StringIO
 st.set_page_config(page_title="Swing Screener", layout="wide")
 st.title("📈 2–3 Day Swing Screener")
 
-# --- 1. Fetch Tickers (S&P 500, S&P 400, NASDAQ-100) ---
+# --- 1. Fetch Full Ticker Universe (S&P 500, S&P 400, NASDAQ-100) ---
 @st.cache_data(ttl=86400)
 def get_universe_tickers():
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
@@ -26,25 +26,40 @@ def get_universe_tickers():
             tables = pd.read_html(StringIO(resp.text))
             for t in tables:
                 if col in t.columns:
-                    syms = t[col].astype(str).str.strip().str.replace(".", "-", regex=False).tolist()
+                    syms = (
+                        t[col]
+                        .astype(str)
+                        .str.strip()
+                        .str.replace(".", "-", regex=False)
+                        .tolist()
+                    )
                     tickers.update(syms)
                     break
         except Exception:
             continue
 
-    # Fallback liquid tickers in case Wikipedia blocks a cloud IP
+    # Fallback liquid tickers if Wikipedia blocks the request
     if not tickers:
         tickers.update([
             "AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL", "TSLA", "AMD", "AVGO", "NFLX",
             "CRM", "ADBE", "QCOM", "INTC", "MU", "AMAT", "LRCX", "KLAC", "PANW", "CRWD",
-            "SNOW", "PLTR", "COIN", "SQ", "SHOP", "UBER", "ABNB", "DKNG", "ROKU", "NET"
+            "SNOW", "PLTR", "COIN", "SHOP", "UBER", "ABNB", "DKNG", "ROKU", "NET", "SMCI",
+            "ARM", "MRVL", "ANET", "DDOG", "ZS", "MDB", "HOOD", "SOFI", "RIVN", "LCID"
         ])
 
     return sorted([t for t in tickers if t.replace("-", "").isalpha()])
 
 # --- 2. Screen Stocks ---
 @st.cache_data(ttl=900)
-def run_screener(tickers, min_vol=1_200_000, min_price=10.0):
+def run_screener(
+    tickers,
+    min_vol=1_200_000,
+    min_price=10.0,
+    min_upside=4.0,
+    max_upside=8.5,
+    rsi_range=(40, 72),
+    require_uptrend=True,
+):
     if not tickers:
         return pd.DataFrame()
 
@@ -77,10 +92,13 @@ def run_screener(tickers, min_vol=1_200_000, min_price=10.0):
             if curr_price < min_price or avg_vol_20 < min_vol:
                 continue
 
-            # Trend & Momentum (EMA 9 > EMA 21, Price > SMA 50)
+            # Trend & Momentum
             ema9 = float(close.ewm(span=9, adjust=False).mean().iloc[-1])
             ema21 = float(close.ewm(span=21, adjust=False).mean().iloc[-1])
             sma50 = float(close.tail(50).mean())
+
+            if require_uptrend and not (curr_price > sma50 and ema9 > ema21):
+                continue
 
             # 14-day ATR
             tr = pd.concat([
@@ -98,23 +116,25 @@ def run_screener(tickers, min_vol=1_200_000, min_price=10.0):
             rs = gain / loss if loss != 0 else 0
             rsi14 = 100 - (100 / (1 + rs))
 
-            # Swing Setup Criteria
-            if (curr_price > sma50) and (ema9 > ema21) and (2.0 <= atr_pct <= 6.5) and (45 <= rsi14 <= 68):
-                target_price = curr_price + (1.75 * atr14)
-                stop_loss = curr_price - (1.0 * atr14)
-                upside_pct = ((target_price - curr_price) / curr_price) * 100
+            if not (rsi_range[0] <= rsi14 <= rsi_range[1]):
+                continue
 
-                if 4.0 <= upside_pct <= 8.5:
-                    results.append({
-                        "Ticker": ticker,
-                        "Price": round(curr_price, 2),
-                        "Target (2-3d)": round(target_price, 2),
-                        "Upside %": round(upside_pct, 2),
-                        "Stop Loss": round(stop_loss, 2),
-                        "ATR %": round(atr_pct, 2),
-                        "RSI": round(rsi14, 1),
-                        "Avg Vol (M)": round(avg_vol_20 / 1_000_000, 2),
-                    })
+            # 2-3 day swing target (~1.75x ATR)
+            target_price = curr_price + (1.75 * atr14)
+            stop_loss = curr_price - (1.0 * atr14)
+            upside_pct = ((target_price - curr_price) / curr_price) * 100
+
+            if min_upside <= upside_pct <= max_upside:
+                results.append({
+                    "Ticker": ticker,
+                    "Price": round(curr_price, 2),
+                    "Target (2-3d)": round(target_price, 2),
+                    "Upside %": round(upside_pct, 2),
+                    "Stop Loss": round(stop_loss, 2),
+                    "ATR %": round(atr_pct, 2),
+                    "RSI": round(rsi14, 1),
+                    "Avg Vol (M)": round(avg_vol_20 / 1_000_000, 2),
+                })
         except Exception:
             continue
 
@@ -155,19 +175,33 @@ def plot_candlestick(ticker, interval="15m", period="5d"):
     st.plotly_chart(fig, use_container_width=True)
 
 # --- UI Layout ---
-col1, col2 = st.columns([1, 1])
-with col1:
-    min_vol_m = st.number_input("Min 20d Avg Vol (Millions)", value=1.2, step=0.2)
-with col2:
-    if st.button("🔄 Refresh Screener", use_container_width=True):
-        st.cache_data.clear()
+with st.expander("⚙️ Screener Filter Settings", expanded=False):
+    col1, col2 = st.columns(2)
+    with col1:
+        min_vol_m = st.number_input("Min 20d Avg Vol (Millions)", value=1.2, step=0.2)
+        upside_range = st.slider("Target Upside % (2–3d)", 2.0, 12.0, (4.0, 8.5), step=0.5)
+    with col2:
+        rsi_range = st.slider("RSI (14) Range", 20, 85, (40, 72))
+        require_uptrend = st.checkbox("Require Uptrend (Price > SMA50 & EMA9 > EMA21)", value=True)
 
-with st.spinner("Scanning large & mid-cap stocks..."):
+if st.button("🔄 Refresh Screener", use_container_width=True):
+    st.cache_data.clear()
+
+with st.spinner("Scanning S&P 500, S&P 400 & NASDAQ-100..."):
     universe = get_universe_tickers()
-    matches = run_screener(universe, min_vol=int(min_vol_m * 1_000_000))
+    matches = run_screener(
+        universe,
+        min_vol=int(min_vol_m * 1_000_000),
+        min_upside=upside_range[0],
+        max_upside=upside_range[1],
+        rsi_range=rsi_range,
+        require_uptrend=require_uptrend,
+    )
+
+st.caption(f"Universe scanned: **{len(universe)}** tickers")
 
 if matches.empty:
-    st.warning("No stocks matched the exact 4%–8% swing criteria right now. Try lowering the volume filter.")
+    st.warning("No stocks matched right now. Tap **⚙️ Screener Filter Settings** above to widen the upside %, RSI range, or uncheck the uptrend filter.")
 else:
     st.subheader(f"Top Swing Setups ({len(matches)} found)")
     st.dataframe(matches, use_container_width=True, hide_index=True)
