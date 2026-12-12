@@ -12,46 +12,55 @@ st.title("📈 2–3 Day Swing Screener")
 
 # --- 1. Fetch Full Ticker Universe (S&P 500, S&P 400, NASDAQ-100) ---
 @st.cache_data(ttl=86400)
-# --- 1. Fetch Full Ticker Universe (S&P 500, S&P 400, NASDAQ-100) ---
-@st.cache_data(ttl=86400)
 def get_universe_tickers():
     tickers = set()
-    csv_sources = [
-        # S&P 500 constituents
-        "https://githubusercontent.com",
-        # S&P 400 MidCap & NASDAQ-100 via reliable public datasets
-        "https://githubusercontent.com",
-    ]
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
 
-    # 1. Load S&P 500
-    try:
-        df_sp500 = pd.read_csv(csv_sources[0])
-        col = "Symbol" if "Symbol" in df_sp500.columns else df_sp500.columns[0]
-        syms = df_sp500[col].astype(str).str.strip().str.replace(".", "-", regex=False).tolist()
-        tickers.update(syms)
-    except Exception:
-        pass
-
-    # 2. Load S&P 500, S&P 400, and NASDAQ-100 from Wikipedia with full paths
     wiki_sources = [
         ("https://wikipedia.org", "Symbol"),
         ("https://wikipedia.org", "Symbol"),
         ("https://wikipedia.org", "Ticker"),
     ]
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+
     for url, col in wiki_sources:
         try:
-            resp = requests.get(url, headers=headers, timeout=10)
+            resp = requests.get(url, headers=headers, timeout=12)
             tables = pd.read_html(StringIO(resp.text))
             for t in tables:
                 if col in t.columns:
-                    syms = t[col].astype(str).str.strip().str.replace(".", "-", regex=False).tolist()
+                    syms = (
+                        t[col]
+                        .astype(str)
+                        .str.strip()
+                        .str.replace(".", "-", regex=False)
+                        .tolist()
+                    )
                     tickers.update(syms)
                     break
         except Exception:
             continue
 
-    # Fallback if all network sources fail
+    # Backup GitHub CSV datasets if Wikipedia blocks cloud IP
+    if len(tickers) < 100:
+        backup_csvs = [
+            "https://githubusercontent.com",
+        ]
+        for csv_url in backup_csvs:
+            try:
+                df_csv = pd.read_csv(csv_url)
+                col = "Symbol" if "Symbol" in df_csv.columns else df_csv.columns[0]
+                syms = (
+                    df_csv[col]
+                    .astype(str)
+                    .str.strip()
+                    .str.replace(".", "-", regex=False)
+                    .tolist()
+                )
+                tickers.update(syms)
+            except Exception:
+                continue
+
+    # Final fallback list if all network sources fail
     if not tickers:
         tickers.update([
             "AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL", "TSLA", "AMD", "AVGO", "NFLX",
@@ -60,8 +69,10 @@ def get_universe_tickers():
             "ARM", "MRVL", "ANET", "DDOG", "ZS", "MDB", "HOOD", "SOFI", "RIVN", "LCID"
         ])
 
-    return sorted([t for t in tickers if t.replace("-", "").isalpha() and len(t) <= 5])
+    return sorted([t for t in tickers if t.replace("-", "").isalpha() and 1 <= len(t) <= 5])
 
+# --- 2. Screen Stocks ---
+@st.cache_data(ttl=900)
 def run_screener(
     tickers,
     min_vol=1_200_000,
@@ -175,6 +186,10 @@ def plot_candlestick(ticker, interval="15m", period="5d"):
     fig.add_trace(go.Bar(
         x=df.index, y=df["Volume"], marker_color=colors, name="Volume"
     ), row=2, col=1)
+
+    # Remove empty overnight/weekend gaps on intraday intervals
+    if interval in ["15m", "1h"]:
+        fig.update_xaxes(type="category", nticks=8)
 
     fig.update_layout(
         title=f"{ticker} ({interval} Chart)",
