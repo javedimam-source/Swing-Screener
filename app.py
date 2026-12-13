@@ -63,10 +63,11 @@ def fetch_market_data(tickers):
         tickers, period="4mo", interval="1d", group_by="ticker", threads=True, progress=False
     )
 
-# --- 3. Screen Current Stocks + Momentum Ranking ---
+# --- 3. Screen Current Stocks (Breakouts vs. Confirmed Bounces) ---
 def run_screener(
     data,
     tickers,
+    strategy_mode="Momentum Breakouts",
     min_vol=1_200_000,
     min_price=10.0,
     min_upside=4.0,
@@ -87,7 +88,7 @@ def run_screener(
             else:
                 df = data.dropna()
 
-            if len(df) < 50:
+            if len(df) < 55:
                 continue
 
             close = df["Close"]
@@ -96,18 +97,24 @@ def run_screener(
             vol = df["Volume"]
 
             curr_price = float(close.iloc[-1])
+            prev_close = float(close.iloc[-2])
+            prev_high = float(high.iloc[-2])
+            prev_low = float(low.iloc[-2])
+            curr_low = float(low.iloc[-1])
+
             avg_vol_20 = float(vol.tail(20).mean())
             curr_vol = float(vol.iloc[-1])
+            prev_vol = float(vol.iloc[-2])
 
             if curr_price < min_price or avg_vol_20 < min_vol:
                 continue
 
-            ema9 = float(close.ewm(span=9, adjust=False).mean().iloc[-1])
-            ema21 = float(close.ewm(span=21, adjust=False).mean().iloc[-1])
+            ema9_series = close.ewm(span=9, adjust=False).mean()
+            ema21_series = close.ewm(span=21, adjust=False).mean()
+            ema9 = float(ema9_series.iloc[-1])
+            ema21 = float(ema21_series.iloc[-1])
+            prev_ema21 = float(ema21_series.iloc[-2])
             sma50 = float(close.tail(50).mean())
-
-            if require_uptrend and not (curr_price > sma50 and ema9 > ema21):
-                continue
 
             # 14-day ATR
             tr = pd.concat([
@@ -116,7 +123,6 @@ def run_screener(
                 (low - close.shift(1)).abs()
             ], axis=1).max(axis=1)
             atr14 = float(tr.tail(14).mean())
-            atr_pct = (atr14 / curr_price) * 100
 
             # RSI (14)
             delta = close.diff()
@@ -125,10 +131,32 @@ def run_screener(
             rs = gain / loss if loss != 0 else 0
             rsi14 = 100 - (100 / (1 + rs))
 
-            if not (rsi_range[0] <= rsi14 <= rsi_range[1]):
-                continue
+            # --- Strategy Branching ---
+            if strategy_mode == "Momentum Breakouts":
+                if require_uptrend and not (curr_price > sma50 and ema9 > ema21):
+                    continue
+                if not (rsi_range[0] <= rsi14 <= rsi_range[1]):
+                    continue
+            else:
+                # Confirmed Support Bounce (Anti-Falling-Knife Rules)
+                # 1. Primary trend still intact above SMA 50
+                if require_uptrend and not (curr_price > sma50):
+                    continue
+                # 2. Recent pullback touched near EMA 21 or SMA 50 support (within 1.5%)
+                touched_support = (prev_low <= prev_ema21 * 1.015) or (prev_low <= sma50 * 1.015)
+                # 3. Higher low today (stopped falling) + bullish trigger close above yesterday's high + volume surge
+                confirmed_bounce = (
+                    (curr_low >= prev_low * 0.995)
+                    and (curr_price > prev_high)
+                    and (curr_price > ema9)
+                    and (curr_vol > prev_vol)
+                )
+                if not (touched_support and confirmed_bounce):
+                    continue
+                if not (35 <= rsi14 <= 65):
+                    continue
 
-            # Momentum Score (5d return % + relative volume + RSI strength)
+            # Momentum Score
             ret_5d = ((curr_price - float(close.iloc[-6])) / float(close.iloc[-6])) * 100
             rel_vol = curr_vol / avg_vol_20
             momentum_score = round((ret_5d * 1.5) + (rel_vol * 10) + (rsi14 * 0.3), 1)
@@ -136,7 +164,13 @@ def run_screener(
             # Exact Entry, Target & Stop Loss
             entry_price = curr_price
             target_price = entry_price + (1.75 * atr14)
-            stop_loss = entry_price - (1.0 * atr14)
+            # For support bounces, place stop just below the bounce swing low or 1.0 ATR
+            if strategy_mode == "Confirmed Support Bounces":
+                swing_floor = min(curr_low, prev_low) * 0.995
+                stop_loss = max(swing_floor, entry_price - (1.2 * atr14))
+            else:
+                stop_loss = entry_price - (1.0 * atr14)
+
             upside_pct = ((target_price - entry_price) / entry_price) * 100
 
             if min_upside <= upside_pct <= max_upside:
@@ -164,12 +198,19 @@ def run_screener(
 
 # --- 4. Backtest Past Picks & P&L (Last 15 Trading Days) ---
 @st.cache_data(ttl=900)
-def run_past_performance(_data, tickers, min_vol=1_200_000, min_upside=4.0, max_upside=8.5, rsi_range=(40, 72)):
+def run_past_performance(
+    _data,
+    tickers,
+    strategy_mode="Momentum Breakouts",
+    min_vol=1_200_000,
+    min_upside=4.0,
+    max_upside=8.5,
+    rsi_range=(40, 72),
+):
     trades = []
     if _data.empty:
         return pd.DataFrame()
 
-    # Check signals from 18 trading days ago up to 4 trading days ago (allowing 3-day exit)
     for ticker in tickers:
         try:
             if isinstance(_data.columns, pd.MultiIndex):
@@ -204,7 +245,6 @@ def run_past_performance(_data, tickers, min_vol=1_200_000, min_upside=4.0, max_
             loss = -delta.clip(upper=0).rolling(14).mean()
             rsi14 = 100 - (100 / (1 + (gain / loss.replace(0, np.nan))))
 
-            # Scan historical entry bars (index -18 to -4)
             start_idx = len(df) - 18
             end_idx = len(df) - 3
             cooldown = 0
@@ -222,51 +262,14 @@ def run_past_performance(_data, tickers, min_vol=1_200_000, min_upside=4.0, max_
                 if np.isnan(atr_val) or np.isnan(rsi_val) or v_avg < min_vol or c_price < 10.0:
                     continue
 
-                if not (c_price > float(sma50.iloc[i]) and float(ema9.iloc[i]) > float(ema21.iloc[i])):
-                    continue
-
-                if not (rsi_range[0] <= rsi_val <= rsi_range[1]):
-                    continue
-
-                target = c_price + (1.75 * atr_val)
-                stop = c_price - (1.0 * atr_val)
-                upside = ((target - c_price) / c_price) * 100
-
-                if min_upside <= upside <= max_upside:
-                    entry_date = df.index[i].strftime("%Y-%m-%d")
-                    exit_date = df.index[i + 3].strftime("%Y-%m-%d")
-                    exit_price = float(close.iloc[i + 3])
-                    status = "3-Day Exit"
-
-                    # Simulate intraday high/low over next 3 trading days
-                    for d in range(1, 4):
-                        day_high = float(high.iloc[i + d])
-                        day_low = float(low.iloc[i + d])
-                        if day_low <= stop:
-                            exit_price = stop
-                            exit_date = df.index[i + d].strftime("%Y-%m-%d")
-                            status = "Stopped Out"
-                            break
-                        if day_high >= target:
-                            exit_price = target
-                            exit_date = df.index[i + d].strftime("%Y-%m-%d")
-                            status = "Target Hit"
-                            break
-
-                    pnl_pct = ((exit_price - c_price) / c_price) * 100
-                    trades.append({
-                        "Entry Date": entry_date,
-                        "Exit Date": exit_date,
-                        "Ticker": ticker,
-                        "Entry ($)": round(c_price, 2),
-                        "Exit ($)": round(exit_price, 2),
-                        "Outcome": status,
-                        "P&L %": round(pnl_pct, 2),
-                    })
-                    cooldown = 3  # Avoid overlapping trades on same ticker
-        except Exception:
-            continue
-
-    trades_df = pd.DataFrame(trades)
-    if not trades_df.empty:
-        trades_df = trades_df.sort_values(by=["Entry Date", "P&L %"], ascending=[False, False]).reset_index(drop=True)
+                if strategy_mode == "Momentum Breakouts":
+                    if not (c_price > float(sma50.iloc[i]) and float(ema9.iloc[i]) > float(ema21.iloc[i])):
+                        continue
+                    if not (rsi_range[0] <= rsi_val <= rsi_range[1]):
+                        continue
+                else:
+                    p_low = float(low.iloc[i - 1])
+                    p_high = float(high.iloc[i - 1])
+                    c_low = float(low.iloc[i])
+                    p_ema21 = float(ema21.iloc[i - 1])
+                    c_sma50 = float(sma50.iloc[i])
