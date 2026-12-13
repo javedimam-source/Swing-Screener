@@ -97,7 +97,6 @@ def run_screener(
             vol = df["Volume"]
 
             curr_price = float(close.iloc[-1])
-            prev_close = float(close.iloc[-2])
             prev_high = float(high.iloc[-2])
             prev_low = float(low.iloc[-2])
             curr_low = float(low.iloc[-1])
@@ -131,20 +130,16 @@ def run_screener(
             rs = gain / loss if loss != 0 else 0
             rsi14 = 100 - (100 / (1 + rs))
 
-            # --- Strategy Branching ---
+            # Strategy Branching
             if strategy_mode == "Momentum Breakouts":
                 if require_uptrend and not (curr_price > sma50 and ema9 > ema21):
                     continue
                 if not (rsi_range[0] <= rsi14 <= rsi_range[1]):
                     continue
             else:
-                # Confirmed Support Bounce (Anti-Falling-Knife Rules)
-                # 1. Primary trend still intact above SMA 50
                 if require_uptrend and not (curr_price > sma50):
                     continue
-                # 2. Recent pullback touched near EMA 21 or SMA 50 support (within 1.5%)
                 touched_support = (prev_low <= prev_ema21 * 1.015) or (prev_low <= sma50 * 1.015)
-                # 3. Higher low today (stopped falling) + bullish trigger close above yesterday's high + volume surge
                 confirmed_bounce = (
                     (curr_low >= prev_low * 0.995)
                     and (curr_price > prev_high)
@@ -164,7 +159,6 @@ def run_screener(
             # Exact Entry, Target & Stop Loss
             entry_price = curr_price
             target_price = entry_price + (1.75 * atr14)
-            # For support bounces, place stop just below the bounce swing low or 1.0 ATR
             if strategy_mode == "Confirmed Support Bounces":
                 swing_floor = min(curr_low, prev_low) * 0.995
                 stop_loss = max(swing_floor, entry_price - (1.2 * atr14))
@@ -273,3 +267,13 @@ def run_past_performance(
                     c_low = float(low.iloc[i])
                     p_ema21 = float(ema21.iloc[i - 1])
                     c_sma50 = float(sma50.iloc[i])
+
+                    if not (c_price > c_sma50):
+                        continue
+                    touched = (p_low <= p_ema21 * 1.015) or (p_low <= c_sma50 * 1.015)
+                    bounced = (
+                        (c_low >= p_low * 0.995)
+                        and (c_price > p_high)
+                        and (c_price > float(ema9.iloc[i]))
+                        and (float(vol.iloc[i]) > float(vol.iloc[i - 1]))
+                    )
