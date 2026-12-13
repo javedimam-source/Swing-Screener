@@ -92,6 +92,7 @@ def check_signal(df, i, ema9, ema21, sma50, avg_vol, atr14, rsi14, mode, min_vol
         return None
     return c_price, target, stop, upside, rsi_v, v_avg
 
+
 def run_screener(data, tickers, mode, min_vol, min_up, max_up, rsi_rng, req_up):
     results = []
     if data.empty:
@@ -182,3 +183,48 @@ with st.expander("⚙️ Screener Filter Settings", expanded=False):
     c1, c2 = st.columns(2)
     min_vol_m = c1.number_input("Min 20d Avg Vol (Millions)", value=1.2, step=0.2)
     upside_range = c1.slider("Target Upside % (2–3d)", 2.0, 12.0, (4.0, 8.5), step=0.5)
+    rsi_range = c2.slider("RSI (14) Range", 20, 85, (40, 72))
+    require_uptrend = c2.checkbox("Require Primary Uptrend (Price > SMA50)", value=True)
+
+if st.button("🔄 Refresh Market Data", use_container_width=True):
+    st.cache_data.clear()
+
+with st.spinner("Loading market data..."):
+    universe = get_universe_tickers()
+    market_data = fetch_market_data(universe)
+
+tab1, tab2 = st.tabs(["🎯 Current Picks & Charts", "📊 Past Picks & P&L"])
+
+with tab1:
+    matches = run_screener(market_data, universe, strategy_mode, int(min_vol_m * 1e6), upside_range[0], upside_range[1], rsi_range, require_uptrend)
+    st.caption(f"Universe scanned: **{len(universe)}** stocks • Mode: **{strategy_mode}**")
+    if matches.empty:
+        st.warning(f"No stocks matched **{strategy_mode}** right now. Try switching modes or widening your filter settings.")
+    else:
+        st.subheader(f"🏆 Momentum Ranking ({len(matches)} Setups)")
+        st.dataframe(matches, use_container_width=True)
+        st.subheader("📉 Collapsible Setup Charts (Tap to Expand)")
+        chart_tf = st.radio("Chart Timeframe:", ["15m", "1h", "1d"], horizontal=True)
+        period_map = {"15m": "5d", "1h": "1mo", "1d": "6mo"}
+        for rank, row in matches.head(15).iterrows():
+            label = f"#{rank} {row['Ticker']} | Entry: ${row['Entry']} → Target: ${row['Target (2-3d)']} (+{row['Upside %']}%) | Mom: {row['Momentum']}"
+            with st.expander(label, expanded=(rank == 1)):
+                m1, m2, m3 = st.columns(3)
+                m1.metric("Exact Entry", f"${row['Entry']}")
+                m2.metric("2–3d Target", f"${row['Target (2-3d)']}", f"+{row['Upside %']}%")
+                m3.metric("Stop Loss", f"${row['Stop Loss']}", f"RSI {row['RSI']}")
+                plot_chart(row["Ticker"], row["Entry"], row["Target (2-3d)"], row["Stop Loss"], chart_tf, period_map[chart_tf])
+
+with tab2:
+    st.subheader(f"📊 Historical Performance: {strategy_mode}")
+    past_trades = run_past_performance(market_data, universe, strategy_mode, int(min_vol_m * 1e6), upside_range[0], upside_range[1], rsi_range)
+    if past_trades.empty:
+        st.info("No historical trades triggered under the current filter settings.")
+    else:
+        wins = len(past_trades[past_trades["P&L %"] > 0])
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Total Signals", f"{len(past_trades)}")
+        c2.metric("Win Rate", f"{(wins / len(past_trades)) * 100:.1f}%")
+        c3.metric("Avg Return / Trade", f"{past_trades['P&L %'].mean():+.2f}%")
+        c4.metric("Cumulative P&L %", f"{past_trades['P&L %'].sum():+.2f}%")
+        st.dataframe(past_trades.style.map(lambda v: f"color: {'#00e676' if v > 0 else ('#ff5252' if v < 0 else 'white')}; font-weight: bold", subset=["P&L %"]), use_container_width=True, hide_index=True)
