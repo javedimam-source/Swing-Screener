@@ -10,179 +10,107 @@ from io import StringIO
 st.set_page_config(page_title="Swing Screener Pro", layout="wide")
 st.title("📈 2–3 Day Swing Screener Pro")
 
-# --- 1. Fetch Full Ticker Universe ---
 @st.cache_data(ttl=86400)
 def get_universe_tickers():
     tickers = set()
-
     try:
         from pytickersymbols import PyTickerSymbols
         stock_data = PyTickerSymbols()
-        for index_name in ["S&P 500", "S&P 400", "NASDAQ 100"]:
-            for stock in stock_data.get_stocks_by_index(index_name):
-                sym = stock.get("symbol", "").strip().replace(".", "-")
+        for idx in ["S&P 500", "S&P 400", "NASDAQ 100"]:
+            for s in stock_data.get_stocks_by_index(idx):
+                sym = s.get("symbol", "").strip().replace(".", "-")
                 if sym:
                     tickers.add(sym)
     except Exception:
         pass
-
     if len(tickers) < 500:
-        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+        headers = {"User-Agent": "Mozilla/5.0"}
         base = "https://" + "en.wikipedia.org" + "/wiki/"
-        pages = [
-            ("List_of_S%26P_500_companies", "Symbol"),
-            ("List_of_S%26P_400_companies", "Symbol"),
-            ("Nasdaq-100", "Ticker"),
-        ]
+        pages = [("List_of_S%26P_500_companies", "Symbol"), ("List_of_S%26P_400_companies", "Symbol"), ("Nasdaq-100", "Ticker")]
         for slug, col in pages:
             try:
                 resp = requests.get(base + slug, headers=headers, timeout=12)
-                tables = pd.read_html(StringIO(resp.text))
-                for t in tables:
+                for t in pd.read_html(StringIO(resp.text)):
                     if col in t.columns:
-                        syms = (
-                            t[col]
-                            .astype(str)
-                            .str.strip()
-                            .str.replace(".", "-", regex=False)
-                            .tolist()
-                        )
-                        tickers.update(syms)
+                        tickers.update(t[col].astype(str).str.strip().str.replace(".", "-", regex=False).tolist())
                         break
             except Exception:
                 continue
-
     return sorted([t for t in tickers if t.replace("-", "").isalpha() and 1 <= len(t) <= 5])
 
-# --- 2. Download Market Data Once ---
 @st.cache_data(ttl=900)
 def fetch_market_data(tickers):
     if not tickers:
         return pd.DataFrame()
-    return yf.download(
-        tickers, period="4mo", interval="1d", group_by="ticker", threads=True, progress=False
-    )
+    return yf.download(tickers, period="4mo", interval="1d", group_by="ticker", threads=True, progress=False)
 
-# --- 3. Screen Current Stocks (Breakouts vs. Confirmed Bounces) ---
-def run_screener(
-    data,
-    tickers,
-    strategy_mode="Momentum Breakouts",
-    min_vol=1_200_000,
-    min_price=10.0,
-    min_upside=4.0,
-    max_upside=8.5,
-    rsi_range=(40, 72),
-    require_uptrend=True,
-):
+def get_ticker_df(data, ticker):
+    if isinstance(data.columns, pd.MultiIndex):
+        return data[ticker].dropna() if ticker in data.columns.get_level_values(0) else pd.DataFrame()
+    return data.dropna()
+
+def compute_indicators(df):
+    c, h, l, v = df["Close"], df["High"], df["Low"], df["Volume"]
+    ema9 = c.ewm(span=9, adjust=False).mean()
+    ema21 = c.ewm(span=21, adjust=False).mean()
+    sma50 = c.rolling(50).mean()
+    avg_vol = v.rolling(20).mean()
+    tr = pd.concat([h - l, (h - c.shift(1)).abs(), (l - c.shift(1)).abs()], axis=1).max(axis=1)
+    atr14 = tr.rolling(14).mean()
+    delta = c.diff()
+    gain = delta.clip(lower=0).rolling(14).mean()
+    loss = -delta.clip(upper=0).rolling(14).mean()
+    rsi14 = 100 - (100 / (1 + (gain / loss.replace(0, np.nan))))
+    return ema9, ema21, sma50, avg_vol, atr14, rsi14
+
+def check_signal(df, i, ema9, ema21, sma50, avg_vol, atr14, rsi14, mode, min_vol, min_up, max_up, rsi_rng, req_up):
+    c_price = float(df["Close"].iloc[i])
+    v_avg = float(avg_vol.iloc[i])
+    atr_v = float(atr14.iloc[i])
+    rsi_v = float(rsi14.iloc[i])
+    if np.isnan(atr_v) or np.isnan(rsi_v) or c_price < 10.0 or v_avg < min_vol:
+        return None
+    if mode == "Momentum Breakouts":
+        if req_up and not (c_price > float(sma50.iloc[i]) and float(ema9.iloc[i]) > float(ema21.iloc[i])):
+            return None
+        if not (rsi_rng[0] <= rsi_v <= rsi_rng[1]):
+            return None
+        stop = c_price - (1.0 * atr_v)
+    else:
+        p_low, p_high = float(df["Low"].iloc[i - 1]), float(df["High"].iloc[i - 1])
+        c_low = float(df["Low"].iloc[i])
+        if req_up and not (c_price > float(sma50.iloc[i])):
+            return None
+        touched = (p_low <= float(ema21.iloc[i - 1]) * 1.015) or (p_low <= float(sma50.iloc[i]) * 1.015)
+        bounced = (c_low >= p_low * 0.995) and (c_price > p_high) and (c_price > float(ema9.iloc[i])) and (float(df["Volume"].iloc[i]) > float(df["Volume"].iloc[i - 1]))
+        if not (touched and bounced and (35 <= rsi_v <= 65)):
+            return None
+        stop = max(min(c_low, p_low) * 0.995, c_price - (1.2 * atr_v))
+    target = c_price + (1.75 * atr_v)
+    upside = ((target - c_price) / c_price) * 100
+    if not (min_up <= upside <= max_up):
+        return None
+    return c_price, target, stop, upside, rsi_v, v_avg
+
+def run_screener(data, tickers, mode, min_vol, min_up, max_up, rsi_rng, req_up):
     results = []
     if data.empty:
         return pd.DataFrame()
-
     for ticker in tickers:
         try:
-            if isinstance(data.columns, pd.MultiIndex):
-                if ticker not in data.columns.get_level_values(0):
-                    continue
-                df = data[ticker].dropna()
-            else:
-                df = data.dropna()
-
+            df = get_ticker_df(data, ticker)
             if len(df) < 55:
                 continue
-
-            close = df["Close"]
-            high = df["High"]
-            low = df["Low"]
-            vol = df["Volume"]
-
-            curr_price = float(close.iloc[-1])
-            prev_high = float(high.iloc[-2])
-            prev_low = float(low.iloc[-2])
-            curr_low = float(low.iloc[-1])
-
-            avg_vol_20 = float(vol.tail(20).mean())
-            curr_vol = float(vol.iloc[-1])
-            prev_vol = float(vol.iloc[-2])
-
-            if curr_price < min_price or avg_vol_20 < min_vol:
-                continue
-
-            ema9_series = close.ewm(span=9, adjust=False).mean()
-            ema21_series = close.ewm(span=21, adjust=False).mean()
-            ema9 = float(ema9_series.iloc[-1])
-            ema21 = float(ema21_series.iloc[-1])
-            prev_ema21 = float(ema21_series.iloc[-2])
-            sma50 = float(close.tail(50).mean())
-
-            # 14-day ATR
-            tr = pd.concat([
-                high - low,
-                (high - close.shift(1)).abs(),
-                (low - close.shift(1)).abs()
-            ], axis=1).max(axis=1)
-            atr14 = float(tr.tail(14).mean())
-
-            # RSI (14)
-            delta = close.diff()
-            gain = float(delta.clip(lower=0).tail(14).mean())
-            loss = float(-delta.clip(upper=0).tail(14).mean())
-            rs = gain / loss if loss != 0 else 0
-            rsi14 = 100 - (100 / (1 + rs))
-
-            # Strategy Branching
-            if strategy_mode == "Momentum Breakouts":
-                if require_uptrend and not (curr_price > sma50 and ema9 > ema21):
-                    continue
-                if not (rsi_range[0] <= rsi14 <= rsi_range[1]):
-                    continue
-            else:
-                if require_uptrend and not (curr_price > sma50):
-                    continue
-                touched_support = (prev_low <= prev_ema21 * 1.015) or (prev_low <= sma50 * 1.015)
-                confirmed_bounce = (
-                    (curr_low >= prev_low * 0.995)
-                    and (curr_price > prev_high)
-                    and (curr_price > ema9)
-                    and (curr_vol > prev_vol)
-                )
-                if not (touched_support and confirmed_bounce):
-                    continue
-                if not (35 <= rsi14 <= 65):
-                    continue
-
-            # Momentum Score
-            ret_5d = ((curr_price - float(close.iloc[-6])) / float(close.iloc[-6])) * 100
-            rel_vol = curr_vol / avg_vol_20
-            momentum_score = round((ret_5d * 1.5) + (rel_vol * 10) + (rsi14 * 0.3), 1)
-
-            # Exact Entry, Target & Stop Loss
-            entry_price = curr_price
-            target_price = entry_price + (1.75 * atr14)
-            if strategy_mode == "Confirmed Support Bounces":
-                swing_floor = min(curr_low, prev_low) * 0.995
-                stop_loss = max(swing_floor, entry_price - (1.2 * atr14))
-            else:
-                stop_loss = entry_price - (1.0 * atr14)
-
-            upside_pct = ((target_price - entry_price) / entry_price) * 100
-
-            if min_upside <= upside_pct <= max_upside:
-                results.append({
-                    "Ticker": ticker,
-                    "Momentum": momentum_score,
-                    "Entry": round(entry_price, 2),
-                    "Target (2-3d)": round(target_price, 2),
-                    "Upside %": round(upside_pct, 2),
-                    "Stop Loss": round(stop_loss, 2),
-                    "5d Ret %": round(ret_5d, 2),
-                    "Rel Vol": round(rel_vol, 2),
-                    "RSI": round(rsi14, 1),
-                    "Avg Vol (M)": round(avg_vol_20 / 1_000_000, 2),
-                })
+            ema9, ema21, sma50, avg_vol, atr14, rsi14 = compute_indicators(df)
+            sig = check_signal(df, len(df) - 1, ema9, ema21, sma50, avg_vol, atr14, rsi14, mode, min_vol, min_up, max_up, rsi_rng, req_up)
+            if sig:
+                entry, target, stop, upside, rsi_v, v_avg = sig
+                ret_5d = ((entry - float(df["Close"].iloc[-6])) / float(df["Close"].iloc[-6])) * 100
+                rel_vol = float(df["Volume"].iloc[-1]) / v_avg
+                mom = round((ret_5d * 1.5) + (rel_vol * 10) + (rsi_v * 0.3), 1)
+                results.append({"Ticker": ticker, "Momentum": mom, "Entry": round(entry, 2), "Target (2-3d)": round(target, 2), "Upside %": round(upside, 2), "Stop Loss": round(stop, 2), "5d Ret %": round(ret_5d, 2), "Rel Vol": round(rel_vol, 2), "RSI": round(rsi_v, 1), "Avg Vol (M)": round(v_avg / 1e6, 2)})
         except Exception:
             continue
-
     res_df = pd.DataFrame(results)
     if not res_df.empty:
         res_df = res_df.sort_values(by="Momentum", ascending=False).reset_index(drop=True)
@@ -190,90 +118,67 @@ def run_screener(
         res_df.index.name = "Rank"
     return res_df
 
-# --- 4. Backtest Past Picks & P&L (Last 15 Trading Days) ---
 @st.cache_data(ttl=900)
-def run_past_performance(
-    _data,
-    tickers,
-    strategy_mode="Momentum Breakouts",
-    min_vol=1_200_000,
-    min_upside=4.0,
-    max_upside=8.5,
-    rsi_range=(40, 72),
-):
+def run_past_performance(_data, tickers, mode, min_vol, min_up, max_up, rsi_rng):
     trades = []
     if _data.empty:
         return pd.DataFrame()
-
     for ticker in tickers:
         try:
-            if isinstance(_data.columns, pd.MultiIndex):
-                if ticker not in _data.columns.get_level_values(0):
-                    continue
-                df = _data[ticker].dropna()
-            else:
-                df = _data.dropna()
-
+            df = get_ticker_df(_data, ticker)
             if len(df) < 75:
                 continue
-
-            close = df["Close"]
-            high = df["High"]
-            low = df["Low"]
-            vol = df["Volume"]
-
-            ema9 = close.ewm(span=9, adjust=False).mean()
-            ema21 = close.ewm(span=21, adjust=False).mean()
-            sma50 = close.rolling(50).mean()
-            avg_vol_20 = vol.rolling(20).mean()
-
-            tr = pd.concat([
-                high - low,
-                (high - close.shift(1)).abs(),
-                (low - close.shift(1)).abs()
-            ], axis=1).max(axis=1)
-            atr14 = tr.rolling(14).mean()
-
-            delta = close.diff()
-            gain = delta.clip(lower=0).rolling(14).mean()
-            loss = -delta.clip(upper=0).rolling(14).mean()
-            rsi14 = 100 - (100 / (1 + (gain / loss.replace(0, np.nan))))
-
-            start_idx = len(df) - 18
-            end_idx = len(df) - 3
+            ema9, ema21, sma50, avg_vol, atr14, rsi14 = compute_indicators(df)
             cooldown = 0
-
-            for i in range(start_idx, end_idx):
+            for i in range(len(df) - 18, len(df) - 3):
                 if cooldown > 0:
                     cooldown -= 1
                     continue
-
-                c_price = float(close.iloc[i])
-                v_avg = float(avg_vol_20.iloc[i])
-                atr_val = float(atr14.iloc[i])
-                rsi_val = float(rsi14.iloc[i])
-
-                if np.isnan(atr_val) or np.isnan(rsi_val) or v_avg < min_vol or c_price < 10.0:
+                sig = check_signal(df, i, ema9, ema21, sma50, avg_vol, atr14, rsi14, mode, min_vol, min_up, max_up, rsi_rng, True)
+                if not sig:
                     continue
+                entry, target, stop, _, _, _ = sig
+                exit_date, exit_price, status = df.index[i + 3].strftime("%Y-%m-%d"), float(df["Close"].iloc[i + 3]), "3-Day Exit"
+                for d in range(1, 4):
+                    if float(df["Low"].iloc[i + d]) <= stop:
+                        exit_price, exit_date, status = stop, df.index[i + d].strftime("%Y-%m-%d"), "Stopped Out"
+                        break
+                    if float(df["High"].iloc[i + d]) >= target:
+                        exit_price, exit_date, status = target, df.index[i + d].strftime("%Y-%m-%d"), "Target Hit"
+                        break
+                trades.append({"Entry Date": df.index[i].strftime("%Y-%m-%d"), "Exit Date": exit_date, "Ticker": ticker, "Entry ($)": round(entry, 2), "Exit ($)": round(exit_price, 2), "Outcome": status, "P&L %": round(((exit_price - entry) / entry) * 100, 2)})
+                cooldown = 3
+        except Exception:
+            continue
+    t_df = pd.DataFrame(trades)
+    return t_df.sort_values(by=["Entry Date", "P&L %"], ascending=[False, False]).reset_index(drop=True) if not t_df.empty else t_df
 
-                if strategy_mode == "Momentum Breakouts":
-                    if not (c_price > float(sma50.iloc[i]) and float(ema9.iloc[i]) > float(ema21.iloc[i])):
-                        continue
-                    if not (rsi_range[0] <= rsi_val <= rsi_range[1]):
-                        continue
-                else:
-                    p_low = float(low.iloc[i - 1])
-                    p_high = float(high.iloc[i - 1])
-                    c_low = float(low.iloc[i])
-                    p_ema21 = float(ema21.iloc[i - 1])
-                    c_sma50 = float(sma50.iloc[i])
+def plot_chart(ticker, entry, target, stop, interval="15m", period="5d"):
+    df = yf.download(ticker, period=period, interval=interval, progress=False)
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    df = df.dropna()
+    df["EMA9"] = df["Close"].ewm(span=9, adjust=False).mean()
+    df["EMA21"] = df["Close"].ewm(span=21, adjust=False).mean()
+    df["SMA50"] = df["Close"].rolling(50).mean()
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.05, row_heights=[0.75, 0.25])
+    fig.add_trace(go.Candlestick(x=df.index, open=df["Open"], high=df["High"], low=df["Low"], close=df["Close"], name="Price"), row=1, col=1)
+    fig.add_trace(go.Scatter(x=df.index, y=df["EMA9"], mode="lines", line=dict(color="#ffd54f", width=1.2), name="EMA 9"), row=1, col=1)
+    fig.add_trace(go.Scatter(x=df.index, y=df["EMA21"], mode="lines", line=dict(color="#ba68c8", width=1.2), name="EMA 21"), row=1, col=1)
+    if len(df) >= 50:
+        fig.add_trace(go.Scatter(x=df.index, y=df["SMA50"], mode="lines", line=dict(color="#4fc3f7", width=1.4), name="SMA 50"), row=1, col=1)
+    fig.add_hline(y=entry, line_dash="solid", line_color="#29b6f6", line_width=2, annotation_text=f"ENTRY: ${entry:.2f}", row=1, col=1)
+    fig.add_hline(y=target, line_dash="dash", line_color="#00e676", line_width=1.5, annotation_text=f"TARGET: ${target:.2f}", row=1, col=1)
+    fig.add_hline(y=stop, line_dash="dash", line_color="#ff5252", line_width=1.5, annotation_text=f"STOP: ${stop:.2f}", row=1, col=1)
+    colors = ["#26a69a" if c >= o else "#ef5350" for c, o in zip(df["Close"], df["Open"])]
+    fig.add_trace(go.Bar(x=df.index, y=df["Volume"], marker_color=colors, showlegend=False), row=2, col=1)
+    if interval in ["15m", "1h"]:
+        fig.update_xaxes(type="category", nticks=8)
+    fig.update_layout(xaxis_rangeslider_visible=False, height=460, margin=dict(l=10, r=10, t=25, b=10), legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1))
+    st.plotly_chart(fig, use_container_width=True)
 
-                    if not (c_price > c_sma50):
-                        continue
-                    touched = (p_low <= p_ema21 * 1.015) or (p_low <= c_sma50 * 1.015)
-                    bounced = (
-                        (c_low >= p_low * 0.995)
-                        and (c_price > p_high)
-                        and (c_price > float(ema9.iloc[i]))
-                        and (float(vol.iloc[i]) > float(vol.iloc[i - 1]))
-                    )
+strategy_mode = st.radio("Setup Strategy Mode:", ["Momentum Breakouts", "Confirmed Support Bounces"], horizontal=True)
+with st.expander("⚙️ Screener Filter Settings", expanded=False):
+    c1, c2 = st.columns(2)
+    min_vol_m = c1.number_input("Min 20d Avg Vol (Millions)", value=1.2, step=0.2)
+    upside_range = c1.slider("Target Upside % (2–3d)", 2.0, 12.0, (4.0, 8.5), step=0.5)
