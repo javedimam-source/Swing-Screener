@@ -16,26 +16,33 @@ def get_universe_tickers():
     try:
         from pytickersymbols import PyTickerSymbols
         stock_data = PyTickerSymbols()
-        for idx in ["S&P 500", "S&P 400", "NASDAQ 100"]:
+        for idx in ["S&P 500", "NASDAQ 100"]:
             for s in stock_data.get_stocks_by_index(idx):
                 sym = s.get("symbol", "").strip().replace(".", "-")
                 if sym:
                     tickers.add(sym)
     except Exception:
         pass
-    if len(tickers) < 500:
-        headers = {"User-Agent": "Mozilla/5.0"}
-        base = "https://" + "en.wikipedia.org" + "/wiki/"
-        pages = [("List_of_S%26P_500_companies", "Symbol"), ("List_of_S%26P_400_companies", "Symbol"), ("Nasdaq-100", "Ticker")]
-        for slug, col in pages:
-            try:
-                resp = requests.get(base + slug, headers=headers, timeout=12)
-                for t in pd.read_html(StringIO(resp.text)):
-                    if col in t.columns:
-                        tickers.update(t[col].astype(str).str.strip().str.replace(".", "-", regex=False).tolist())
-                        break
-            except Exception:
-                continue
+
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+    base = "https://" + "en.wikipedia.org" + "/wiki/"
+    pages = [
+        ("List_of_S%26P_500_companies", "Symbol"),
+        ("List_of_S%26P_400_companies", "Symbol"),
+        ("Nasdaq-100", "Ticker"),
+    ]
+    for slug, col in pages:
+        try:
+            resp = requests.get(base + slug, headers=headers, timeout=12)
+            for t in pd.read_html(StringIO(resp.text)):
+                if col in t.columns:
+                    tickers.update(
+                        t[col].astype(str).str.strip().str.replace(".", "-", regex=False).tolist()
+                    )
+                    break
+        except Exception:
+            continue
+
     return sorted([t for t in tickers if t.replace("-", "").isalpha() and 1 <= len(t) <= 5])
 
 @st.cache_data(ttl=900)
