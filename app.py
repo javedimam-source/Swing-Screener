@@ -65,6 +65,8 @@ def compute_indicators(df):
 
 def check_signal(df, i, ema9, ema21, sma50, avg_vol, atr14, rsi14, mode, min_vol, min_up, max_up, rsi_rng, req_up):
     c_price = float(df["Close"].iloc[i])
+    c_high = float(df["High"].iloc[i])
+    c_low = float(df["Low"].iloc[i])
     v_avg = float(avg_vol.iloc[i])
     atr_v = float(atr14.iloc[i])
     rsi_v = float(rsi14.iloc[i])
@@ -78,20 +80,37 @@ def check_signal(df, i, ema9, ema21, sma50, avg_vol, atr14, rsi14, mode, min_vol
         stop = c_price - (1.0 * atr_v)
     else:
         p_low, p_high = float(df["Low"].iloc[i - 1]), float(df["High"].iloc[i - 1])
-        c_low = float(df["Low"].iloc[i])
-        if req_up and not (c_price > float(sma50.iloc[i])):
+        ema21_v = float(ema21.iloc[i])
+        sma50_v = float(sma50.iloc[i])
+        recent_high = float(df["High"].iloc[max(0, i - 10):i].max())
+        if req_up and not (c_price > sma50_v):
             return None
-        touched = (p_low <= float(ema21.iloc[i - 1]) * 1.015) or (p_low <= float(sma50.iloc[i]) * 1.015)
-        bounced = (c_low >= p_low * 0.995) and (c_price > p_high) and (c_price > float(ema9.iloc[i])) and (float(df["Volume"].iloc[i]) > float(df["Volume"].iloc[i - 1]))
-        if not (touched and bounced and (35 <= rsi_v <= 65)):
+        # 1. Must be a real pullback from recent 10-day high (at least 0.8 ATR off peak)
+        pulled_back = (recent_high - min(c_low, p_low)) >= (0.8 * atr_v)
+        # 2. Swing low must physically kiss EMA21 or SMA50 (within +0.5% above to -1.5% below)
+        swing_low = min(c_low, p_low)
+        near_ema21 = (ema21_v * 0.985) <= swing_low <= (ema21_v * 1.005)
+        near_sma50 = (sma50_v * 0.985) <= swing_low <= (sma50_v * 1.005)
+        active_support = ema21_v if near_ema21 else sma50_v
+        # 3. Anti-chase cap: Entry price must still be close to support (within 1.2 ATR)
+        not_extended = (c_price - active_support) <= (1.2 * atr_v)
+        # 4. Strong bullish reversal candle closing in top 40% of range above yesterday's high
+        candle_rng = max(c_high - c_low, 1e-6)
+        strong_close = ((c_price - c_low) / candle_rng) >= 0.60
+        bounced = (
+            (c_low >= p_low * 0.995)
+            and (c_price > p_high)
+            and strong_close
+            and (float(df["Volume"].iloc[i]) > float(df["Volume"].iloc[i - 1]))
+        )
+        if not (pulled_back and (near_ema21 or near_sma50) and not_extended and bounced and (35 <= rsi_v <= 60)):
             return None
-        stop = max(min(c_low, p_low) * 0.995, c_price - (1.2 * atr_v))
+        stop = max(swing_low * 0.995, c_price - (1.0 * atr_v))
     target = c_price + (1.75 * atr_v)
     upside = ((target - c_price) / c_price) * 100
     if not (min_up <= upside <= max_up):
         return None
     return c_price, target, stop, upside, rsi_v, v_avg
-
 
 def run_screener(data, tickers, mode, min_vol, min_up, max_up, rsi_rng, req_up):
     results = []
